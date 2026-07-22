@@ -62,6 +62,22 @@ go run font_pixelizer.go [flags]
 go run font_pixelizer.go -font SpaceMono-Regular.ttf -min 12 -max 64 -step 0.01 -output output_symmetry_regular -sheets -topn 10
 ```
 
+To analyze a range and directly generate a Playdate `.fnt`/image-table pair
+for its highest-ranked size:
+
+```bash
+go run . \
+  -font UniversCondensed-Bold.ttf \
+  -min 12 -max 17 -step 0.05 \
+  -output generated/bold \
+  -topn 1 -playdate \
+  -basename UniversCondensed-Bold-14
+```
+
+The generated PNG follows Playdate's required
+`name-table-cellWidth-cellHeight.png` convention. The `.fnt` contains matching
+glyph widths, negative tracking for glyph overhangs, and TrueType kerning.
+
 ### Command-Line Flags
 
 | Flag | Description | Default |
@@ -76,6 +92,10 @@ go run font_pixelizer.go -font SpaceMono-Regular.ttf -min 12 -max 64 -step 0.01 
 | `-sheets` | Generate font sheets for top N sizes | `false` |
 | `-topn` | Number of top results to generate sheets for | `10` |
 | `-verbose` | Print detailed progress | `false` |
+| `-playdate` | Generate Playdate `.fnt` and image-table PNG pairs for the top results | `false` |
+| `-basename` | Base name for generated Playdate font files | Input font name |
+| `-charset` | Characters included in generated Playdate fonts | Printable ASCII |
+| `-threshold` | Glyph opacity threshold from 0–255 | `128` |
 
 ### Example Output
 
