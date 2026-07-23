@@ -31,6 +31,7 @@ Even high-symmetry results (92%) benefit from manual refinement to achieve pixel
 - 🔍 Analyzes thousands of font sizes in seconds using parallel processing
 - 📊 Ranks results by symmetry and smoothness metrics
 - 🖼️ Generates font sheets ready for pixel font conversion
+- 🔡 Optionally tunes non-symmetrical glyphs within a small range around the winning global size
 - 📝 Creates detailed reports with per-letter analysis
 - ⚡ Fast multi-threaded processing
 
@@ -78,6 +79,35 @@ The generated PNG follows Playdate's required
 `name-table-cellWidth-cellHeight.png` convention. The `.fnt` contains matching
 glyph widths, negative tracking for glyph overhangs, and TrueType kerning.
 
+To preserve the winning size for symmetry-critical letters while locally tuning
+the other uppercase glyphs within ±0.25 points:
+
+```bash
+go run . \
+  -font UniversCondensed-Bold.ttf \
+  -min 12 -max 17 -step 0.01 \
+  -letters ABCDEFGHIJKLMNOPQRSTUVWXYZ \
+  -output generated/per-glyph \
+  -per-glyph-range 0.25 \
+  -per-glyph-extra b \
+  -symmetry-shift 1 \
+  -symmetry-vertical-extra 'vwx08' \
+  -symmetry-horizontal-extra 'cx038' \
+  -symmetry-rotational 'Zz' \
+  -mirror-pairs '(){}'
+```
+
+The local search reuses the candidate sizes from the completed global sweep,
+then rerenders only the small winning-size window. Each candidate is drawn in
+its real sheet slot and downsampled with the complete sheet geometry, ensuring
+that its score describes the exact pixels written to the output PNG. The tool
+writes baseline and optimized sheets, a side-by-side preview, and
+`per_glyph_report.tsv` under the output directory's `per_glyph/` folder.
+When mirror pairs are requested, their characters are added to the analysis
+automatically. The cleaner member of each pair is retained and horizontally
+mirrored into its partner's cell on the same baseline. `mirror_pair_report.tsv`
+records the original best-offset mismatch and the selected source glyph.
+
 ### Command-Line Flags
 
 | Flag | Description | Default |
@@ -96,6 +126,17 @@ glyph widths, negative tracking for glyph overhangs, and TrueType kerning.
 | `-basename` | Base name for generated Playdate font files | Input font name |
 | `-charset` | Characters included in generated Playdate fonts | Printable ASCII |
 | `-threshold` | Glyph opacity threshold from 0–255 | `128` |
+| `-per-glyph-range` | Search radius around the winning global size for each glyph (`0` keeps base sizes; mirroring can still run) | `0` |
+| `-per-glyph-extra` | Additional glyphs to optimize without including them in the global-size ranking (for example, `abcdefghijklmnopqrstuvwxyz`) | Empty |
+| `-per-glyph-all` | Also tune letters currently protected by the symmetry analysis | `false` |
+| `-per-glyph-weight-penalty` | Cost for proportional changes in a glyph's ink area | `1.0` |
+| `-per-glyph-bounds-penalty` | Cost for every pixel of width or height drift | `0.15` |
+| `-symmetry-shift` | High-resolution pixel shift tried along each symmetry-relevant axis | `0` |
+| `-symmetry-vertical-extra` | Additional glyphs expected to mirror left-to-right; they join the analyzed character set automatically | Empty |
+| `-symmetry-horizontal-extra` | Additional glyphs expected to mirror top-to-bottom; they join the analyzed character set automatically | Empty |
+| `-symmetry-rotational` | Glyphs expected to remain identical after a 180° rotation; they join the analyzed character set automatically | Empty |
+| `-mirror-pairs` | Ordered glyph pairs to make exact horizontal mirrors, such as `(){}[]` | Empty |
+| `-mirror-shift` | Horizontal high-resolution pixel shift tried on mirror-pair members before replacing one (`1` is 0.25 output pixels at 4× scale) | `1` |
 
 ### Example Output
 
@@ -169,11 +210,48 @@ output_dir/
 
 1. **Rendering**: Each letter is rendered at high resolution with antialiasing, then downsampled and thresholded to create clean black-and-white pixels
 
-2. **Symmetry Analysis**: Letters that should be symmetrical (A, H, M, O, V, W, X, Y, T for vertical; C, D, E for horizontal) are checked pixel-by-pixel
+2. **Symmetry Analysis**: Built-in uppercase expectations are checked
+   pixel-by-pixel (A, H, I, M, O, T, V, W, X, and Y vertically; C, D, E, H,
+   I, O, and X horizontally). Optional vertical, horizontal, and 180°
+   rotational sets can add lowercase letters, numerals, or font-specific forms.
+   A glyph may belong to multiple sets, and must satisfy every requested
+   symmetry to count as exact.
 
 3. **Smoothness Calculation**: The area-to-perimeter ratio measures how clean the edges are (higher = smoother)
 
 4. **Ranking**: Results are sorted first by symmetry percentage, then by smoothness score
+
+5. **Optional Local Search**: For each non-symmetry-critical glyph, the tool
+   rerenders each size in `winning size ± per-glyph-range` in that glyph's real
+   output-sheet cell. It selects the exact exported raster with the lowest
+   perimeter/area ratio plus configurable ink-area and bounds-drift penalties.
+   Equal scores prefer the global size. Symmetry-critical glyphs are excluded
+   from this compactness search unless `-per-glyph-all` is supplied; the
+   separate symmetry pass below may still choose a nearby size that strictly
+   improves their symmetry.
+
+   Characters supplied through `-per-glyph-extra` join this local pass without
+   influencing the global winning size. This makes it possible to opt lowercase
+   glyphs in selectively while keeping an uppercase-focused global analysis.
+
+6. **Optional Symmetry Alignment**: For self-mirrored glyphs, the tool can try
+   small origin changes only along the relevant axis: horizontal movement for
+   vertically symmetric glyphs and vertical movement for horizontally symmetric
+   glyphs. Glyphs expected to have both symmetries (H, I, O, and X) search all
+   horizontal/vertical shift combinations in the configured range. Rotational
+   glyphs also search both axes because either coordinate can move the rotation
+   center. The symmetry
+   pass also checks nearby sizes from `-per-glyph-range`, prioritizing exact
+   symmetry and then the smallest size/position change. A candidate is retained
+   only when it reduces pixel symmetry error while preserving raster height; its
+   width may grow or shrink. Asymmetric glyphs are never shifted.
+
+7. **Optional Pair Alignment and Mirroring**: For each pair supplied through
+   `-mirror-pairs`, the tool first tries small horizontal origin shifts that
+   preserve both raster bounds. It accepts shifts only when they make the
+   original glyphs exact mirrors. If alignment alone cannot do that, the
+   lower-scoring member becomes the source and its exact horizontal mirror
+   replaces the partner. Ordinary glyphs are never position-shifted.
 
 ## Use Cases
 

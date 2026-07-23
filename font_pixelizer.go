@@ -22,41 +22,77 @@ import (
 
 // SymmetryResult holds symmetry metrics for a letter
 type SymmetryResult struct {
-	Letter        rune
-	IsSymmetrical bool
-	SymmetryError int    // Number of mismatched pixels
-	Axis          string // "vertical" or "horizontal"
+	Letter          rune
+	IsSymmetrical   bool
+	SymmetryError   int // Total mismatched pixel pairs across requested symmetries
+	Axis            string
+	Vertical        bool
+	Horizontal      bool
+	Rotational      bool
+	VerticalError   int
+	HorizontalError int
+	RotationalError int
+}
+
+type SymmetryRequirements struct {
+	Vertical   bool
+	Horizontal bool
+	Rotational bool
+}
+
+const (
+	defaultVerticalSymmetryLetters   = "OWMYHAXVTI"
+	defaultHorizontalSymmetryLetters = "DECHIOX"
+)
+
+type GlyphRasterMetrics struct {
+	Area   int
+	Width  int
+	Height int
 }
 
 // AnalysisResult holds the quality metrics for a specific font size
 type AnalysisResult struct {
-	FontSize         float64
-	TotalAnomalies   int
-	AvgAnomalies     float64
-	LetterScores     map[rune]int
-	QualityScore     float64 // Lower is better
-	SymmetryResults  []SymmetryResult
-	SymmetricalCount int     // Number of perfectly symmetrical letters
-	SymmetryScore    float64 // Higher is better (percentage of symmetrical letters)
-	SmoothnessScore  float64 // Higher is better (average area/perimeter ratio)
+	FontSize            float64
+	TotalAnomalies      int
+	AvgAnomalies        float64
+	LetterScores        map[rune]int
+	LetterSurfaceRatios map[rune]float64 // Perimeter/area for each glyph; lower is better
+	LetterRasterMetrics map[rune]GlyphRasterMetrics
+	QualityScore        float64 // Lower is better
+	SymmetryResults     []SymmetryResult
+	SymmetricalCount    int     // Number of perfectly symmetrical letters
+	SymmetryScore       float64 // Higher is better (percentage of symmetrical letters)
+	SmoothnessScore     float64 // Higher is better (average area/perimeter ratio)
 }
 
 // Config holds the analysis configuration
 type Config struct {
-	FontPath         string
-	MinSize          float64
-	MaxSize          float64
-	SizeStep         float64
-	AntialiasScale   int
-	Letters          string
-	OutputDir        string
-	Verbose          bool
-	TopN             int
-	GenerateSheets   bool
-	GeneratePlaydate bool
-	PlaydateBaseName string
-	PlaydateCharSet  string
-	OpacityThreshold int
+	FontPath                string
+	MinSize                 float64
+	MaxSize                 float64
+	SizeStep                float64
+	AntialiasScale          int
+	Letters                 string
+	OutputDir               string
+	Verbose                 bool
+	TopN                    int
+	GenerateSheets          bool
+	GeneratePlaydate        bool
+	PlaydateBaseName        string
+	PlaydateCharSet         string
+	OpacityThreshold        int
+	PerGlyphRange           float64
+	PerGlyphExtra           string
+	PerGlyphAll             bool
+	PerGlyphWeightPenalty   float64
+	PerGlyphBoundsPenalty   float64
+	SymmetryShift           int
+	SymmetryVerticalExtra   string
+	SymmetryHorizontalExtra string
+	SymmetryRotational      string
+	MirrorPairs             string
+	MirrorShift             int
 }
 
 func main() {
@@ -76,12 +112,54 @@ func main() {
 	flag.StringVar(&cfg.PlaydateBaseName, "basename", "", "Base name for generated Playdate font files (defaults to the input font name)")
 	flag.StringVar(&cfg.PlaydateCharSet, "charset", " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~", "Characters to include in generated Playdate fonts")
 	flag.IntVar(&cfg.OpacityThreshold, "threshold", 128, "Opacity threshold used for generated Playdate glyphs (0-255)")
+	flag.Float64Var(&cfg.PerGlyphRange, "per-glyph-range", 0, "Search this far above and below the winning size for a better size per glyph (0 keeps base sizes)")
+	flag.StringVar(&cfg.PerGlyphExtra, "per-glyph-extra", "", "Additional glyphs to include only in the per-glyph search, without changing global size ranking")
+	flag.BoolVar(&cfg.PerGlyphAll, "per-glyph-all", false, "Allow per-glyph optimization to alter symmetry-critical letters too")
+	flag.Float64Var(&cfg.PerGlyphWeightPenalty, "per-glyph-weight-penalty", 1.0, "Penalty for proportional ink-area drift during per-glyph search")
+	flag.Float64Var(&cfg.PerGlyphBoundsPenalty, "per-glyph-bounds-penalty", 0.15, "Penalty for each pixel of glyph bounds drift during per-glyph search")
+	flag.IntVar(&cfg.SymmetryShift, "symmetry-shift", 0, "High-resolution pixel shift to try along each symmetry-relevant axis")
+	flag.StringVar(&cfg.SymmetryVerticalExtra, "symmetry-vertical-extra", "", "Additional glyphs expected to have vertical mirror symmetry")
+	flag.StringVar(&cfg.SymmetryHorizontalExtra, "symmetry-horizontal-extra", "", "Additional glyphs expected to have horizontal mirror symmetry")
+	flag.StringVar(&cfg.SymmetryRotational, "symmetry-rotational", "", "Glyphs expected to have 180-degree rotational symmetry")
+	flag.StringVar(&cfg.MirrorPairs, "mirror-pairs", "", "Pairs whose cleaner member should be mirrored into its partner, for example '(){}'")
+	flag.IntVar(&cfg.MirrorShift, "mirror-shift", 1, "Horizontal high-resolution pixel shift to try when aligning mirror pairs")
 
 	flag.Parse()
 
 	if cfg.FontPath == "" {
 		log.Fatal("Font path is required. Use -font flag.")
 	}
+	if cfg.SizeStep <= 0 {
+		log.Fatal("Step must be greater than zero.")
+	}
+	if cfg.MinSize > cfg.MaxSize {
+		log.Fatal("Minimum font size cannot be greater than maximum font size.")
+	}
+	if cfg.PerGlyphRange < 0 {
+		log.Fatal("Per-glyph range cannot be negative.")
+	}
+	if cfg.PerGlyphWeightPenalty < 0 || cfg.PerGlyphBoundsPenalty < 0 {
+		log.Fatal("Per-glyph penalties cannot be negative.")
+	}
+	if cfg.MirrorShift < 0 {
+		log.Fatal("Mirror shift cannot be negative.")
+	}
+	if cfg.SymmetryShift < 0 {
+		log.Fatal("Symmetry shift cannot be negative.")
+	}
+	pairs, err := parseMirrorPairs(cfg.MirrorPairs)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, pair := range pairs {
+		if !strings.ContainsRune(cfg.Letters, pair.left) {
+			cfg.Letters += string(pair.left)
+		}
+		if !strings.ContainsRune(cfg.Letters, pair.right) {
+			cfg.Letters += string(pair.right)
+		}
+	}
+	addConfiguredSymmetryLetters(&cfg)
 
 	if cfg.OutputDir != "" {
 		if err := os.MkdirAll(cfg.OutputDir, 0755); err != nil {
@@ -103,6 +181,10 @@ func main() {
 	fmt.Printf("Analyzing font: %s\n", cfg.FontPath)
 	fmt.Printf("Size range: %.2f - %.2f (step: %.2f)\n", cfg.MinSize, cfg.MaxSize, cfg.SizeStep)
 	fmt.Printf("Letters: %s\n", cfg.Letters)
+	if cfg.SymmetryVerticalExtra != "" || cfg.SymmetryHorizontalExtra != "" || cfg.SymmetryRotational != "" {
+		fmt.Printf("Optional symmetry sets: vertical=%q horizontal=%q rotational=%q\n",
+			cfg.SymmetryVerticalExtra, cfg.SymmetryHorizontalExtra, cfg.SymmetryRotational)
+	}
 	fmt.Printf("Total sizes to test: %d\n\n", int((cfg.MaxSize-cfg.MinSize)/cfg.SizeStep)+1)
 
 	// Analyze all font sizes
@@ -185,6 +267,12 @@ func main() {
 			log.Fatalf("Failed to generate Playdate fonts: %v", err)
 		}
 	}
+
+	if cfg.PerGlyphRange > 0 || cfg.SymmetryShift > 0 || cfg.MirrorPairs != "" {
+		if err := generatePerGlyphProof(ttfFont, results, cfg); err != nil {
+			log.Fatalf("Failed to generate per-glyph proof: %v", err)
+		}
+	}
 }
 
 func analyzeFontSizes(ttfFont *truetype.Font, cfg Config) []AnalysisResult {
@@ -231,9 +319,11 @@ func analyzeFontSizes(ttfFont *truetype.Font, cfg Config) []AnalysisResult {
 
 func analyzeFontSize(ttfFont *truetype.Font, fontSize float64, cfg Config) AnalysisResult {
 	result := AnalysisResult{
-		FontSize:        fontSize,
-		LetterScores:    make(map[rune]int),
-		SymmetryResults: make([]SymmetryResult, 0),
+		FontSize:            fontSize,
+		LetterScores:        make(map[rune]int),
+		LetterSurfaceRatios: make(map[rune]float64),
+		LetterRasterMetrics: make(map[rune]GlyphRasterMetrics),
+		SymmetryResults:     make([]SymmetryResult, 0),
 	}
 
 	totalAnomalies := 0
@@ -243,9 +333,14 @@ func analyzeFontSize(ttfFont *truetype.Font, fontSize float64, cfg Config) Analy
 
 	for _, letter := range cfg.Letters {
 		img := renderLetter(ttfFont, letter, fontSize, cfg.AntialiasScale)
-		anomalies := countPixelAnomalies(img)
+		surfaceRatio := calculateSurfaceRatio(img)
+		anomalies := int(surfaceRatio * 1000.0)
 
 		result.LetterScores[letter] = anomalies
+		result.LetterSurfaceRatios[letter] = surfaceRatio
+		result.LetterRasterMetrics[letter] = GlyphRasterMetrics{
+			Area: calculateArea(img), Width: img.Bounds().Dx(), Height: img.Bounds().Dy(),
+		}
 		totalAnomalies += anomalies
 
 		// Calculate smoothness (area/perimeter ratio) for this letter
@@ -253,7 +348,7 @@ func analyzeFontSize(ttfFont *truetype.Font, fontSize float64, cfg Config) Analy
 		totalSmoothness += smoothness
 
 		// Check symmetry for this letter
-		symResult := checkLetterSymmetry(letter, img)
+		symResult := checkLetterSymmetryForConfig(letter, img, cfg)
 		result.SymmetryResults = append(result.SymmetryResults, symResult)
 
 		// Count symmetrical letters (only for letters that should be symmetrical)
@@ -512,16 +607,18 @@ func countPixelAnomalies(img *image.Gray) int {
 	// Calculate perimeter-to-area ratio (2D equivalent of surface-area-to-volume)
 	// Smoother letters have lower ratios, jagged letters have higher ratios
 
-	area := calculateArea(img)
-	if area == 0 {
-		return 10000 // Empty letter, penalize heavily
-	}
-
-	perimeter := calculatePerimeter(img)
-
 	// Return ratio scaled by 1000 for integer comparison
 	// Lower ratio = smoother letter form
-	return int(float64(perimeter) / float64(area) * 1000.0)
+	return int(calculateSurfaceRatio(img) * 1000.0)
+}
+
+func calculateSurfaceRatio(img *image.Gray) float64 {
+	area := calculateArea(img)
+	if area == 0 {
+		return 10.0 // Empty glyph: preserve the historical anomaly penalty of 10000.
+	}
+
+	return float64(calculatePerimeter(img)) / float64(area)
 }
 
 func calculateArea(img *image.Gray) int {
@@ -657,36 +754,97 @@ func measureHorizontalSymmetry(img *image.Gray) int {
 	return mismatches
 }
 
+// measureRotationalSymmetry compares each pixel pair once under a 180-degree rotation.
+func measureRotationalSymmetry(img *image.Gray) int {
+	bounds := img.Bounds()
+	width := bounds.Dx()
+	height := bounds.Dy()
+	total := width * height
+	mismatches := 0
+	for index := 0; index < total/2; index++ {
+		x := index % width
+		y := index / width
+		mirrorIndex := total - 1 - index
+		mirrorX := mirrorIndex % width
+		mirrorY := mirrorIndex / width
+		if img.GrayAt(bounds.Min.X+x, bounds.Min.Y+y).Y != img.GrayAt(bounds.Min.X+mirrorX, bounds.Min.Y+mirrorY).Y {
+			mismatches++
+		}
+	}
+	return mismatches
+}
+
 // checkLetterSymmetry determines if a letter should be symmetrical and measures it
 func checkLetterSymmetry(letter rune, img *image.Gray) SymmetryResult {
-	verticalSymLetters := "OWMYHAXVT"
-	horizontalSymLetters := "DEC"
+	return measureRequestedSymmetry(letter, img, symmetryRequirementsForLetter(letter, Config{}))
+}
 
+func checkLetterSymmetryForConfig(letter rune, img *image.Gray, cfg Config) SymmetryResult {
+	return measureRequestedSymmetry(letter, img, symmetryRequirementsForLetter(letter, cfg))
+
+}
+
+func measureRequestedSymmetry(letter rune, img *image.Gray, requirements SymmetryRequirements) SymmetryResult {
 	result := SymmetryResult{
-		Letter: letter,
+		Letter:     letter,
+		Vertical:   requirements.Vertical,
+		Horizontal: requirements.Horizontal,
+		Rotational: requirements.Rotational,
+		Axis:       symmetryRequirementLabel(requirements),
 	}
-
-	// Check if this letter should be vertically symmetrical
-	if strings.ContainsRune(verticalSymLetters, letter) {
-		result.Axis = "vertical"
-		result.SymmetryError = measureVerticalSymmetry(img)
-		result.IsSymmetrical = (result.SymmetryError == 0)
-		return result
+	if requirements.Vertical {
+		result.VerticalError = measureVerticalSymmetry(img)
 	}
-
-	// Check if this letter should be horizontally symmetrical
-	if strings.ContainsRune(horizontalSymLetters, letter) {
-		result.Axis = "horizontal"
-		result.SymmetryError = measureHorizontalSymmetry(img)
-		result.IsSymmetrical = (result.SymmetryError == 0)
-		return result
+	if requirements.Horizontal {
+		result.HorizontalError = measureHorizontalSymmetry(img)
 	}
-
-	// Letter is not expected to be symmetrical
-	result.Axis = "none"
-	result.IsSymmetrical = true // Don't penalize non-symmetrical letters
-	result.SymmetryError = 0
+	if requirements.Rotational {
+		result.RotationalError = measureRotationalSymmetry(img)
+	}
+	result.SymmetryError = result.VerticalError + result.HorizontalError + result.RotationalError
+	result.IsSymmetrical = result.Axis == "none" || result.SymmetryError == 0
 	return result
+}
+
+func symmetryRequirementsForLetter(letter rune, cfg Config) SymmetryRequirements {
+	return SymmetryRequirements{
+		Vertical:   strings.ContainsRune(defaultVerticalSymmetryLetters+cfg.SymmetryVerticalExtra, letter),
+		Horizontal: strings.ContainsRune(defaultHorizontalSymmetryLetters+cfg.SymmetryHorizontalExtra, letter),
+		Rotational: strings.ContainsRune(cfg.SymmetryRotational, letter),
+	}
+}
+
+func addConfiguredSymmetryLetters(cfg *Config) {
+	for _, char := range cfg.SymmetryVerticalExtra + cfg.SymmetryHorizontalExtra + cfg.SymmetryRotational {
+		if !strings.ContainsRune(cfg.Letters, char) {
+			cfg.Letters += string(char)
+		}
+	}
+}
+
+func symmetryRequirementLabel(requirements SymmetryRequirements) string {
+	parts := make([]string, 0, 3)
+	if requirements.Vertical {
+		parts = append(parts, "vertical")
+	}
+	if requirements.Horizontal {
+		parts = append(parts, "horizontal")
+	}
+	if requirements.Rotational {
+		parts = append(parts, "rotational")
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	if len(parts) == 2 && requirements.Vertical && requirements.Horizontal && !requirements.Rotational {
+		return "both"
+	}
+	return strings.Join(parts, "+")
+}
+
+func symmetryAxesForLetter(letter rune) (vertical, horizontal bool) {
+	requirements := symmetryRequirementsForLetter(letter, Config{})
+	return requirements.Vertical, requirements.Horizontal
 }
 
 func saveDetailedReport(results []AnalysisResult, cfg Config) {
@@ -816,112 +974,15 @@ func generateFontSheets(ttfFont *truetype.Font, results []AnalysisResult, cfg Co
 // generateFontSheet creates a font sheet image for a specific font size
 // Layout: 6 rows × 16 columns with 1px spacing, matching the Python implementation
 func generateFontSheet(ttfFont *truetype.Font, fontSize float64, outputPath string, cfg Config) error {
-	// Character layout (6 rows of 16 characters each)
-	lines := []string{
-		" !\"#$%&'()*+,-./",
-		"0123456789:;<=>?",
-		"@ABCDEFGHIJKLMNO",
-		"PQRSTUVWXYZ[\\]^_",
-		"`abcdefghijklmno",
-		"pqrstuvwxyz{|}~■",
-	}
+	return generateExactFontSheet(ttfFont, fontSize, nil, nil, outputPath, cfg)
+}
 
-	scale := cfg.AntialiasScale
-	scaledSize := fontSize * float64(scale)
+// generateFontSheetWithSizes renders a sheet on one shared baseline while
+// allowing selected glyphs to use a locally optimized size.
+func generateFontSheetWithSizes(ttfFont *truetype.Font, fontSize float64, glyphSizes map[rune]float64, outputPath string, cfg Config) error {
+	return generateExactFontSheet(ttfFont, fontSize, glyphSizes, nil, outputPath, cfg)
+}
 
-	// Create face for measurements
-	face := truetype.NewFace(ttfFont, &truetype.Options{
-		Size: scaledSize,
-		DPI:  72,
-	})
-	defer face.Close()
-
-	// Get font metrics
-	bounds := ttfFont.Bounds(fixed.Int26_6(scaledSize * 64))
-	ascent := int(float64(bounds.Max.Y) / 64.0)
-	descent := int(float64(-bounds.Min.Y) / 64.0)
-
-	// Find maximum character width
-	maxWidth := 0
-	for _, line := range lines {
-		for _, char := range line {
-			advance, _ := face.GlyphAdvance(char)
-			width := int(float64(advance) / 64.0)
-			if width > maxWidth {
-				maxWidth = width
-			}
-		}
-	}
-
-	// Cell dimensions with padding
-	paddingTop := 8 * scale
-	paddingBottom := 4 * scale
-	charWidth := maxWidth + 8
-	charHeight := paddingTop + ascent + descent + paddingBottom
-	baselineOffset := paddingTop + ascent
-
-	// Grid layout
-	cols := 16
-	rows := 6
-	spacing := 1 * scale
-	edgeOffset := 1 * scale
-
-	// Calculate image size
-	imgWidth := edgeOffset*2 + (charWidth * cols) + (spacing * (cols - 1))
-	imgHeight := edgeOffset*2 + (charHeight * rows) + (spacing * (rows - 1))
-
-	// Create high-resolution image
-	img := image.NewGray(image.Rect(0, 0, imgWidth, imgHeight))
-	draw.Draw(img, img.Bounds(), &image.Uniform{color.White}, image.Point{}, draw.Src)
-
-	// Setup freetype context
-	c := freetype.NewContext()
-	c.SetDPI(72)
-	c.SetFont(ttfFont)
-	c.SetFontSize(scaledSize)
-	c.SetClip(img.Bounds())
-	c.SetDst(img)
-	c.SetSrc(&image.Uniform{color.Black})
-
-	// Render each character
-	for rowIdx, line := range lines {
-		for colIdx, char := range line {
-			// Calculate cell position
-			cellX := edgeOffset + colIdx*(charWidth+spacing)
-			cellY := edgeOffset + rowIdx*(charHeight+spacing)
-
-			// Get character width for centering
-			advance, _ := face.GlyphAdvance(char)
-			charW := int(float64(advance) / 64.0)
-
-			// Center horizontally in cell
-			charX := cellX + (charWidth-charW)/2
-			charY := cellY + baselineOffset
-
-			// Draw character
-			pt := freetype.Pt(charX, charY)
-			c.DrawString(string(char), pt)
-		}
-	}
-
-	// Downsample to final size
-	targetWidth := imgWidth / scale
-	targetHeight := imgHeight / scale
-	downsampled := downsampleImage(img, targetWidth, targetHeight)
-
-	// Apply threshold (no dithering)
-	thresholded := applyThreshold(downsampled, 127)
-
-	// Save as PNG
-	f, err := os.Create(outputPath)
-	if err != nil {
-		return fmt.Errorf("failed to create output file: %v", err)
-	}
-	defer f.Close()
-
-	if err := png.Encode(f, thresholded); err != nil {
-		return fmt.Errorf("failed to encode PNG: %v", err)
-	}
-
-	return nil
+func generateFontSheetWithOptions(ttfFont *truetype.Font, fontSize float64, glyphSizes map[rune]float64, mirrorSources map[rune]rune, outputPath string, cfg Config) error {
+	return generateExactFontSheet(ttfFont, fontSize, glyphSizes, mirrorSources, outputPath, cfg)
 }
