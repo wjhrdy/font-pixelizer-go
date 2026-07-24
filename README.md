@@ -78,6 +78,11 @@ go run . \
 The generated PNG follows Playdate's required
 `name-table-cellWidth-cellHeight.png` convention. The `.fnt` contains matching
 glyph widths, negative tracking for glyph overhangs, and TrueType kerning.
+When any per-glyph, symmetry-shift, or mirror-pair option is enabled alongside
+`-playdate`, the exporter now evaluates glyphs in their actual Playdate
+image-table cells and writes the optimized rasters into the final font pair.
+It also writes Playdate-specific per-glyph and mirror-pair TSV reports beside
+the generated font.
 
 To preserve the winning size for symmetry-critical letters while locally tuning
 the other uppercase glyphs within ±0.25 points:

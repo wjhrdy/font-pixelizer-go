@@ -52,6 +52,13 @@ func parseMirrorPairs(value string) ([]mirrorPair, error) {
 }
 
 func chooseMirrorSources(ttfFont *truetype.Font, optimizations []glyphOptimization, sizes map[rune]float64, cfg Config, layout fontSheetLayout) ([]mirrorPairSelection, map[rune]rune, map[rune]image.Point) {
+	renderer := func(char rune, fontSize float64, offset image.Point) *image.Gray {
+		return renderGlyphCellAtOffset(ttfFont, char, fontSize, offset, layout)
+	}
+	return chooseMirrorSourcesWithRenderer(optimizations, sizes, cfg, renderer)
+}
+
+func chooseMirrorSourcesWithRenderer(optimizations []glyphOptimization, sizes map[rune]float64, cfg Config, renderer glyphCellRenderer) ([]mirrorPairSelection, map[rune]rune, map[rune]image.Point) {
 	pairs, _ := parseMirrorPairs(cfg.MirrorPairs) // Configuration was validated before analysis.
 	byChar := make(map[rune]glyphOptimization, len(optimizations))
 	for _, item := range optimizations {
@@ -76,12 +83,12 @@ func chooseMirrorSources(ttfFont *truetype.Font, optimizations []glyphOptimizati
 			sourceItem = right
 		}
 
-		leftImage := renderGlyphCell(ttfFont, pair.left, left.chosenSize, layout)
-		rightImage := renderGlyphCell(ttfFont, pair.right, right.chosenSize, layout)
+		leftImage := renderer(pair.left, left.chosenSize, image.Point{})
+		rightImage := renderer(pair.right, right.chosenSize, image.Point{})
 		exactMismatch, _, _ := mirroredMismatch(leftImage, rightImage, 0)
 		mismatch, offsetX, offsetY := mirroredMismatch(leftImage, rightImage, 2)
-		leftShift, rightShift, shiftFound := findExactMirrorPairShifts(
-			ttfFont, pair, left.chosenSize, right.chosenSize, cfg.MirrorShift, layout,
+		leftShift, rightShift, shiftFound := findExactMirrorPairShiftsWithRenderer(
+			pair, left.chosenSize, right.chosenSize, cfg.MirrorShift, renderer,
 		)
 		alignedByShift := shiftFound && (leftShift != 0 || rightShift != 0)
 		if alignedByShift {
@@ -103,17 +110,24 @@ func chooseMirrorSources(ttfFont *truetype.Font, optimizations []glyphOptimizati
 }
 
 func findExactMirrorPairShifts(ttfFont *truetype.Font, pair mirrorPair, leftSize, rightSize float64, radius int, layout fontSheetLayout) (int, int, bool) {
+	renderer := func(char rune, fontSize float64, offset image.Point) *image.Gray {
+		return renderGlyphCellAtOffset(ttfFont, char, fontSize, offset, layout)
+	}
+	return findExactMirrorPairShiftsWithRenderer(pair, leftSize, rightSize, radius, renderer)
+}
+
+func findExactMirrorPairShiftsWithRenderer(pair mirrorPair, leftSize, rightSize float64, radius int, renderer glyphCellRenderer) (int, int, bool) {
 	leftImages := make(map[int]*image.Gray, radius*2+1)
 	rightImages := make(map[int]*image.Gray, radius*2+1)
-	_, leftBaseMetrics := analyzeGlyphRaster(renderGlyphCell(ttfFont, pair.left, leftSize, layout))
-	_, rightBaseMetrics := analyzeGlyphRaster(renderGlyphCell(ttfFont, pair.right, rightSize, layout))
+	_, leftBaseMetrics := analyzeGlyphRaster(renderer(pair.left, leftSize, image.Point{}))
+	_, rightBaseMetrics := analyzeGlyphRaster(renderer(pair.right, rightSize, image.Point{}))
 	for shift := -radius; shift <= radius; shift++ {
-		left := renderGlyphCellAtOffset(ttfFont, pair.left, leftSize, image.Pt(shift, 0), layout)
+		left := renderer(pair.left, leftSize, image.Pt(shift, 0))
 		_, leftMetrics := analyzeGlyphRaster(left)
 		if leftMetrics.Width == leftBaseMetrics.Width && leftMetrics.Height == leftBaseMetrics.Height {
 			leftImages[shift] = left
 		}
-		right := renderGlyphCellAtOffset(ttfFont, pair.right, rightSize, image.Pt(shift, 0), layout)
+		right := renderer(pair.right, rightSize, image.Pt(shift, 0))
 		_, rightMetrics := analyzeGlyphRaster(right)
 		if rightMetrics.Width == rightBaseMetrics.Width && rightMetrics.Height == rightBaseMetrics.Height {
 			rightImages[shift] = right

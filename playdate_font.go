@@ -39,6 +39,19 @@ type playdateFontMetrics struct {
 	ascent     int
 }
 
+type playdateFontLayout struct {
+	metrics       playdateFontMetrics
+	positions     map[rune]int
+	columns       int
+	rows          int
+	scale         int
+	highWidth     int
+	highHeight    int
+	targetWidth   int
+	targetHeight  int
+	grayThreshold uint8
+}
+
 func generatePlaydateFonts(ttfFont *truetype.Font, results []AnalysisResult, cfg Config) error {
 	if cfg.OpacityThreshold < 0 || cfg.OpacityThreshold > 255 {
 		return fmt.Errorf("threshold must be between 0 and 255")
@@ -85,9 +98,41 @@ func generatePlaydateFonts(ttfFont *truetype.Font, results []AnalysisResult, cfg
 			return fmt.Errorf("measure %.2fpx font: %w", result.FontSize, err)
 		}
 
+		layout := newPlaydateFontLayout(metrics, cfg)
+		var glyphSizes map[rune]float64
+		var glyphOffsets map[rune]image.Point
+		var mirrorSources map[rune]rune
+		if playdatePerGlyphEnabled(cfg) {
+			renderer := func(char rune, fontSize float64, offset image.Point) *image.Gray {
+				return renderPlaydateGlyphCell(ttfFont, char, fontSize, offset, layout)
+			}
+			optimizations, sizes, offsets := optimizeGlyphSizesWithRenderer(result, results, cfg, renderer)
+			mirrorSelections, mirrors, pairOffsets := chooseMirrorSourcesWithRenderer(optimizations, sizes, cfg, renderer)
+			for char, offset := range pairOffsets {
+				offsets[char] = offset
+			}
+			glyphSizes, glyphOffsets, mirrorSources = sizes, offsets, mirrors
+			if err := writePerGlyphReport(filepath.Join(outputDir, resultBaseName+"-playdate-per-glyph.tsv"), result.FontSize, cfg, optimizations); err != nil {
+				return err
+			}
+			if len(mirrorSelections) > 0 {
+				if err := writeMirrorPairReport(filepath.Join(outputDir, resultBaseName+"-playdate-mirror-pairs.tsv"), mirrorSelections); err != nil {
+					return err
+				}
+			}
+			changed := 0
+			for _, item := range optimizations {
+				if item.rasterChanged {
+					changed++
+				}
+			}
+			fmt.Printf("Playdate per-glyph optimization changed %d/%d analyzed rasters\n", changed, len(optimizations))
+			printMirrorPairSummary(mirrorSelections)
+		}
+
 		pngName := fmt.Sprintf("%s-table-%d-%d.png", resultBaseName, metrics.cellWidth, metrics.cellHeight)
 		pngPath := filepath.Join(outputDir, pngName)
-		if err := writePlaydateFontPNG(ttfFont, result.FontSize, metrics, cfg, pngPath); err != nil {
+		if err := writePlaydateFontPNGWithOptions(ttfFont, result.FontSize, layout, glyphSizes, glyphOffsets, mirrorSources, pngPath); err != nil {
 			return err
 		}
 
@@ -101,6 +146,10 @@ func generatePlaydateFonts(ttfFont *truetype.Font, results []AnalysisResult, cfg
 	}
 
 	return nil
+}
+
+func playdatePerGlyphEnabled(cfg Config) bool {
+	return cfg.PerGlyphRange > 0 || cfg.SymmetryShift > 0 || cfg.MirrorPairs != ""
 }
 
 func measurePlaydateFont(ttfFont *truetype.Font, fontSize float64, chars []rune) (playdateFontMetrics, error) {
@@ -158,39 +207,54 @@ func measurePlaydateFont(ttfFont *truetype.Font, fontSize float64, chars []rune)
 }
 
 func writePlaydateFontPNG(ttfFont *truetype.Font, fontSize float64, metrics playdateFontMetrics, cfg Config, outputPath string) error {
+	layout := newPlaydateFontLayout(metrics, cfg)
+	return writePlaydateFontPNGWithOptions(ttfFont, fontSize, layout, nil, nil, nil, outputPath)
+}
+
+func newPlaydateFontLayout(metrics playdateFontMetrics, cfg Config) playdateFontLayout {
 	columns := int(math.Ceil(math.Sqrt(float64(len(metrics.glyphs)))))
 	rows := int(math.Ceil(float64(len(metrics.glyphs)) / float64(columns)))
 	scale := cfg.AntialiasScale
 	if scale < 1 {
 		scale = 1
 	}
+	positions := make(map[rune]int, len(metrics.glyphs))
+	for index, glyph := range metrics.glyphs {
+		positions[glyph.char] = index
+	}
+	targetWidth := columns * metrics.cellWidth
+	targetHeight := rows * metrics.cellHeight
+	return playdateFontLayout{
+		metrics: metrics, positions: positions, columns: columns, rows: rows, scale: scale,
+		highWidth: targetWidth * scale, highHeight: targetHeight * scale,
+		targetWidth: targetWidth, targetHeight: targetHeight,
+		grayThreshold: uint8(255 - cfg.OpacityThreshold),
+	}
+}
 
-	highWidth := columns * metrics.cellWidth * scale
-	highHeight := rows * metrics.cellHeight * scale
-	highResolution := image.NewGray(image.Rect(0, 0, highWidth, highHeight))
+func writePlaydateFontPNGWithOptions(ttfFont *truetype.Font, fontSize float64, layout playdateFontLayout, glyphSizes map[rune]float64, glyphOffsets map[rune]image.Point, mirrorSources map[rune]rune, outputPath string) error {
+	highResolution := image.NewGray(image.Rect(0, 0, layout.highWidth, layout.highHeight))
 	draw.Draw(highResolution, highResolution.Bounds(), &image.Uniform{C: color.White}, image.Point{}, draw.Src)
 
-	context := freetype.NewContext()
-	context.SetDPI(72)
-	context.SetFont(ttfFont)
-	context.SetFontSize(fontSize * float64(scale))
-	context.SetClip(highResolution.Bounds())
-	context.SetDst(highResolution)
-	context.SetSrc(&image.Uniform{C: color.Black})
-
-	for index, glyph := range metrics.glyphs {
-		column := index % columns
-		row := index / columns
-		x := (column*metrics.cellWidth + metrics.offsetX) * scale
-		y := (row*metrics.cellHeight + metrics.ascent) * scale
-		if _, err := context.DrawString(string(glyph.char), freetype.Pt(x, y)); err != nil {
-			return fmt.Errorf("render %s: %w", fntGlyphName(glyph.char), err)
+	for index, glyph := range layout.metrics.glyphs {
+		drawChar := glyph.char
+		if source, ok := mirrorSources[glyph.char]; ok {
+			drawChar = source
+		}
+		size := fontSize
+		if selected, ok := glyphSizes[drawChar]; ok {
+			size = selected
+		}
+		offset := glyphOffsets[drawChar]
+		if _, mirror := mirrorSources[glyph.char]; mirror {
+			drawMirroredPlaydateGlyphInCell(highResolution, ttfFont, drawChar, size, index, offset, layout)
+		} else if err := drawPlaydateGlyphInCell(highResolution, ttfFont, drawChar, size, index, offset, layout); err != nil {
+			return err
 		}
 	}
 
-	downsampled := downsampleImage(highResolution, columns*metrics.cellWidth, rows*metrics.cellHeight)
-	grayThreshold := uint8(255 - cfg.OpacityThreshold)
-	thresholded := applyThreshold(downsampled, grayThreshold)
+	downsampled := downsampleImage(highResolution, layout.targetWidth, layout.targetHeight)
+	thresholded := applyThreshold(downsampled, layout.grayThreshold)
 	output := image.NewNRGBA(thresholded.Bounds())
 	for y := thresholded.Bounds().Min.Y; y < thresholded.Bounds().Max.Y; y++ {
 		for x := thresholded.Bounds().Min.X; x < thresholded.Bounds().Max.X; x++ {
@@ -209,6 +273,68 @@ func writePlaydateFontPNG(ttfFont *truetype.Font, fontSize float64, metrics play
 		return fmt.Errorf("encode %s: %w", outputPath, err)
 	}
 	return nil
+}
+
+func renderPlaydateGlyphCell(ttfFont *truetype.Font, char rune, fontSize float64, offset image.Point, layout playdateFontLayout) *image.Gray {
+	if _, ok := layout.positions[char]; !ok {
+		return image.NewGray(image.Rect(0, 0, 1, 1))
+	}
+	// Playdate cells are exact integer multiples of the antialiasing scale,
+	// so rendering one local cell has the same sampling phase as its slot in
+	// the complete image table while avoiding a full-sheet allocation per
+	// optimization candidate.
+	highWidth := layout.metrics.cellWidth * layout.scale
+	highHeight := layout.metrics.cellHeight * layout.scale
+	highResolution := newWhiteGray(image.Rect(0, 0, highWidth, highHeight))
+	if err := drawPlaydateGlyphInCell(highResolution, ttfFont, char, fontSize, 0, offset, layout); err != nil {
+		return image.NewGray(image.Rect(0, 0, 1, 1))
+	}
+	downsampled := downsampleImage(highResolution, layout.metrics.cellWidth, layout.metrics.cellHeight)
+	return cropToContent(applyThreshold(downsampled, layout.grayThreshold))
+}
+
+func drawPlaydateGlyphInCell(dst *image.Gray, ttfFont *truetype.Font, char rune, fontSize float64, index int, offset image.Point, layout playdateFontLayout) error {
+	column := index % layout.columns
+	row := index / layout.columns
+	x := (column*layout.metrics.cellWidth+layout.metrics.offsetX)*layout.scale + offset.X
+	y := (row*layout.metrics.cellHeight+layout.metrics.ascent)*layout.scale + offset.Y
+	context := freetype.NewContext()
+	context.SetDPI(72)
+	context.SetFont(ttfFont)
+	context.SetFontSize(fontSize * float64(layout.scale))
+	context.SetClip(dst.Bounds())
+	context.SetDst(dst)
+	context.SetSrc(&image.Uniform{C: color.Black})
+	if _, err := context.DrawString(string(char), freetype.Pt(x, y)); err != nil {
+		return fmt.Errorf("render %s: %w", fntGlyphName(char), err)
+	}
+	return nil
+}
+
+func drawMirroredPlaydateGlyphInCell(dst *image.Gray, ttfFont *truetype.Font, char rune, fontSize float64, index int, offset image.Point, layout playdateFontLayout) {
+	cellWidth := layout.metrics.cellWidth * layout.scale
+	cellHeight := layout.metrics.cellHeight * layout.scale
+	cell := newWhiteGray(image.Rect(0, 0, cellWidth, cellHeight))
+	context := freetype.NewContext()
+	context.SetDPI(72)
+	context.SetFont(ttfFont)
+	context.SetFontSize(fontSize * float64(layout.scale))
+	context.SetClip(cell.Bounds())
+	context.SetDst(cell)
+	context.SetSrc(&image.Uniform{C: color.Black})
+	x := layout.metrics.offsetX*layout.scale + offset.X
+	y := layout.metrics.ascent*layout.scale + offset.Y
+	context.DrawString(string(char), freetype.Pt(x, y))
+
+	column := index % layout.columns
+	row := index / layout.columns
+	cellX := column * cellWidth
+	cellY := row * cellHeight
+	for y := 0; y < cellHeight; y++ {
+		for x := 0; x < cellWidth; x++ {
+			dst.SetGray(cellX+x, cellY+y, cell.GrayAt(cellWidth-1-x, y))
+		}
+	}
 }
 
 func writePlaydateFNT(ttfFont *truetype.Font, fontSize float64, metrics playdateFontMetrics, outputPath string) error {

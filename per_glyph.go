@@ -47,6 +47,8 @@ type glyphOptimization struct {
 	optimizedHeight       int
 }
 
+type glyphCellRenderer func(char rune, fontSize float64, offset image.Point) *image.Gray
+
 func generatePerGlyphProof(ttfFont *truetype.Font, results []AnalysisResult, cfg Config) error {
 	if len(results) == 0 {
 		return fmt.Errorf("no analyzed font sizes available")
@@ -150,13 +152,20 @@ func generatePerGlyphProof(ttfFont *truetype.Font, results []AnalysisResult, cfg
 }
 
 func optimizeGlyphSizes(ttfFont *truetype.Font, base AnalysisResult, results []AnalysisResult, cfg Config, layout fontSheetLayout) ([]glyphOptimization, map[rune]float64, map[rune]image.Point) {
+	renderer := func(char rune, fontSize float64, offset image.Point) *image.Gray {
+		return renderGlyphCellAtOffset(ttfFont, char, fontSize, offset, layout)
+	}
+	return optimizeGlyphSizesWithRenderer(base, results, cfg, renderer)
+}
+
+func optimizeGlyphSizesWithRenderer(base AnalysisResult, results []AnalysisResult, cfg Config, renderer glyphCellRenderer) ([]glyphOptimization, map[rune]float64, map[rune]image.Point) {
 	chars := perGlyphCharacters(cfg)
 	items := make([]glyphOptimization, 0, len(chars))
 	sizes := make(map[rune]float64, len(chars))
 	offsets := make(map[rune]image.Point, len(chars))
 
 	for _, char := range chars {
-		baseImage := renderGlyphCell(ttfFont, char, base.FontSize, layout)
+		baseImage := renderer(char, base.FontSize, image.Point{})
 		baseRatio, baseMetrics := analyzeGlyphRaster(baseImage)
 		bestSize := base.FontSize
 		bestRatio := baseRatio
@@ -170,7 +179,7 @@ func optimizeGlyphSizes(ttfFont *truetype.Font, base AnalysisResult, results []A
 				if math.Abs(candidate.FontSize-base.FontSize) > cfg.PerGlyphRange+1e-12 {
 					continue
 				}
-				candidateImage := renderGlyphCell(ttfFont, char, candidate.FontSize, layout)
+				candidateImage := renderer(char, candidate.FontSize, image.Point{})
 				ratio, metrics := analyzeGlyphRaster(candidateImage)
 				fixedCellResults = append(fixedCellResults, AnalysisResult{
 					FontSize:            candidate.FontSize,
@@ -182,17 +191,17 @@ func optimizeGlyphSizes(ttfFont *truetype.Font, base AnalysisResult, results []A
 		}
 
 		bestOffset := image.Point{}
-		optimizedImage := renderGlyphCell(ttfFont, char, bestSize, layout)
+		optimizedImage := renderer(char, bestSize, image.Point{})
 		chosenSymmetry := checkLetterSymmetryForConfig(char, cropToContent(optimizedImage), cfg)
 		if baseSymmetry.Axis != "none" && locked && (cfg.PerGlyphRange > 0 || cfg.SymmetryShift > 0) {
-			bestSize, bestOffset, optimizedImage, chosenSymmetry = optimizeSymmetryGlyphNeighborhood(
-				ttfFont, char, base.FontSize, baseImage, baseSymmetry,
-				results, cfg.PerGlyphRange, cfg.SymmetryShift, layout,
+			bestSize, bestOffset, optimizedImage, chosenSymmetry = optimizeSymmetryGlyphNeighborhoodWithRenderer(
+				char, base.FontSize, baseImage, baseSymmetry,
+				results, cfg.PerGlyphRange, cfg.SymmetryShift, renderer,
 			)
 			bestRatio, bestMetrics = analyzeGlyphRaster(optimizedImage)
 		} else if baseSymmetry.Axis != "none" && cfg.SymmetryShift > 0 {
-			bestOffset, optimizedImage, chosenSymmetry = optimizeSymmetryGlyphShift(
-				ttfFont, char, bestSize, optimizedImage, chosenSymmetry, cfg.SymmetryShift, layout,
+			bestOffset, optimizedImage, chosenSymmetry = optimizeSymmetryGlyphShiftWithRenderer(
+				char, bestSize, optimizedImage, chosenSymmetry, cfg.SymmetryShift, renderer,
 			)
 			bestRatio, bestMetrics = analyzeGlyphRaster(optimizedImage)
 		}
@@ -242,14 +251,28 @@ func perGlyphCharacters(cfg Config) []rune {
 }
 
 func optimizeSymmetryGlyphShift(ttfFont *truetype.Font, char rune, fontSize float64, unshifted *image.Gray, unshiftedSymmetry SymmetryResult, radius int, layout fontSheetLayout) (image.Point, *image.Gray, SymmetryResult) {
-	_, offset, optimized, symmetry := optimizeSymmetryGlyphNeighborhood(
-		ttfFont, char, fontSize, unshifted, unshiftedSymmetry,
-		nil, 0, radius, layout,
+	renderer := func(char rune, fontSize float64, offset image.Point) *image.Gray {
+		return renderGlyphCellAtOffset(ttfFont, char, fontSize, offset, layout)
+	}
+	return optimizeSymmetryGlyphShiftWithRenderer(char, fontSize, unshifted, unshiftedSymmetry, radius, renderer)
+}
+
+func optimizeSymmetryGlyphShiftWithRenderer(char rune, fontSize float64, unshifted *image.Gray, unshiftedSymmetry SymmetryResult, radius int, renderer glyphCellRenderer) (image.Point, *image.Gray, SymmetryResult) {
+	_, offset, optimized, symmetry := optimizeSymmetryGlyphNeighborhoodWithRenderer(
+		char, fontSize, unshifted, unshiftedSymmetry,
+		nil, 0, radius, renderer,
 	)
 	return offset, optimized, symmetry
 }
 
 func optimizeSymmetryGlyphNeighborhood(ttfFont *truetype.Font, char rune, baseSize float64, unshifted *image.Gray, unshiftedSymmetry SymmetryResult, results []AnalysisResult, sizeRange float64, shiftRadius int, layout fontSheetLayout) (float64, image.Point, *image.Gray, SymmetryResult) {
+	renderer := func(char rune, fontSize float64, offset image.Point) *image.Gray {
+		return renderGlyphCellAtOffset(ttfFont, char, fontSize, offset, layout)
+	}
+	return optimizeSymmetryGlyphNeighborhoodWithRenderer(char, baseSize, unshifted, unshiftedSymmetry, results, sizeRange, shiftRadius, renderer)
+}
+
+func optimizeSymmetryGlyphNeighborhoodWithRenderer(char rune, baseSize float64, unshifted *image.Gray, unshiftedSymmetry SymmetryResult, results []AnalysisResult, sizeRange float64, shiftRadius int, renderer glyphCellRenderer) (float64, image.Point, *image.Gray, SymmetryResult) {
 	_, baseMetrics := analyzeGlyphRaster(unshifted)
 	bestSize := baseSize
 	bestOffset := image.Point{}
@@ -274,7 +297,7 @@ func optimizeSymmetryGlyphNeighborhood(ttfFont *truetype.Font, char rune, baseSi
 		for shiftY := yMin; shiftY <= yMax; shiftY++ {
 			for shiftX := xMin; shiftX <= xMax; shiftX++ {
 				offset := image.Pt(shiftX, shiftY)
-				candidate := renderGlyphCellAtOffset(ttfFont, char, candidateSize, offset, layout)
+				candidate := renderer(char, candidateSize, offset)
 				_, metrics := analyzeGlyphRaster(candidate)
 				if metrics.Height != baseMetrics.Height {
 					continue
